@@ -2,7 +2,7 @@
 use gpui::{App, Window};
 #[cfg(not(target_os = "macos"))]
 use gpui::{IntoElement, ParentElement};
-use gpui_shell::ComponentArgs;
+use herdr_shell::ComponentArgs;
 
 pub fn set_occluded(window: &Window, visible: &std::collections::HashSet<u64>, occluded: bool) {
     #[cfg(target_os = "macos")]
@@ -100,7 +100,7 @@ mod retention_tests {
 #[cfg(target_os = "macos")]
 mod macos {
     use gpui::{div, canvas, px, App, AppContext, Bounds, Context, Entity, IntoElement, ParentElement, Pixels, Render, Styled, Window};
-    use gpui_shell::{ComponentArgs, HostValue};
+    use herdr_shell::{ComponentArgs, HostValue};
     use objc2_app_kit::NSView;
     use std::{cell::{Cell, RefCell}, io::{BufRead, BufReader}, process::{ChildStdin, Command, Stdio}, rc::{Rc, Weak}};
     use wry::{WebView, WebViewBuilder, WebViewExtMacOS, Rect, dpi::{LogicalPosition, LogicalSize}};
