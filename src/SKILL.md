@@ -178,10 +178,17 @@ those files or the generated guide. The app rewrites them on start.
   includes TypeScript, TSX, JSX (the TypeScriptReact grammar), and Dart.
 - For mobile testing, Devices is a global toolbar panel beside Files, Changes and Notes.
   Use `node ~/.config/herdr-app/mods/devices/agent.mjs show`, then `open --device EXACT_ID --app APP_ID`.
-  It connects the shared panel, independent of the calling agent or workspace; `--app` is optional.
-  `status` reads its connection; `run current snapshot -i` and `run current click @e1` reuse it.
-  Coordinate input; `close current` disconnects it explicitly. A different active device/app
-  is never silently replaced. Explicit `--pane PANE_ID` retains legacy sibling-pane support.
+  It connects a slot of the shared panel (up to four, one device each), independent of the calling
+  agent or workspace; `--app` is optional. `open` returns the `session` and `slot`: keep the session.
+  It reuses the slot already on that device, else uses an empty slot, else takes over the least
+  recently used slot whose owner terminal is not working or blocked, else fails `DEVICE_IN_USE`.
+  A slot connected by hand has no owner and is never taken, nor is one that took a command in
+  the last 60s. Every connect gives the slot a new session: an old SESSION fails with
+  "session ended" (run `open` again). A slot owned by a finished terminal must be disconnected by
+  the person. `status` reads slot 1 plus a `slots` list;
+  `run SESSION snapshot -i` addresses your device, and `current` works only while one slot is connected.
+  Coordinate input; `close SESSION` disconnects explicitly. A different active device/app
+  is never silently replaced in a slot. Explicit `--pane PANE_ID` retains legacy sibling-pane support.
   Switching workspaces or hiding the panel retains its browser/stream; Restart video replaces it.
   Simulator startup is headless. Stalled video shows a reconnecting state and recovers without reopening the device app or repeating input.
   Setup & input explains device selection and manual actions; Inspect screen text reads automation refs.

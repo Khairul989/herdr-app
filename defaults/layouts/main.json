@@ -170,6 +170,39 @@
                           "global": true
                         }
                       }
+                    },
+                    {
+                      "id": "devices-2",
+                      "type": "block",
+                      "content": {
+                        "mod": "devices",
+                        "props": {
+                          "global": true,
+                          "slot": 2
+                        }
+                      }
+                    },
+                    {
+                      "id": "devices-3",
+                      "type": "block",
+                      "content": {
+                        "mod": "devices",
+                        "props": {
+                          "global": true,
+                          "slot": 3
+                        }
+                      }
+                    },
+                    {
+                      "id": "devices-4",
+                      "type": "block",
+                      "content": {
+                        "mod": "devices",
+                        "props": {
+                          "global": true,
+                          "slot": 4
+                        }
+                      }
                     }
                   ]
                 }

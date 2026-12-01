@@ -30,6 +30,33 @@ replays input, restarts the device app, or reboots the simulator. Restart video
 replaces the stream only. Disconnect closes the helper app session and leaves
 the simulator running. Shutting down the simulator is a separate explicit action.
 
+## Device slots: parallel agents
+
+The global panel has up to four slots (`devices`, `devices-2`..`devices-4` in the
+`main` layout), each with its own `status.json`: slot 1 in `device-global/`, slot N
+in `device-global/slot-N/`. `status.json` carries `slot` and `owner` (the terminal
+that connected it, null for a person). `open` reuses the slot already on that device,
+else connects the first empty slot, else releases the least recently used slot whose
+owner terminal is not working or blocked, else fails `DEVICE_IN_USE`. This reverses
+the earlier stance that Devices never reads agent ownership: with one connection a
+second agent could only ask the user to disconnect the first agent's device.
+
+Symptoms: `DEVICE_IN_USE` means every slot is held by a working, blocked or
+unowned (hand-connected) claim; the message names each slot, device and owner. A
+slot that stays "empty" in the tab strip was never shown (its mod starts the first
+time it shows). `current` fails with several slots connected: use the `session`
+returned by `open` or listed by `status`. Least recently used is approximated by the
+age of the slot's `status.json`, and a slot whose session took a command in the last 60
+seconds (`device-panels/SESSION/active`) is never released. `DEVICE_IN_USE` saying
+`could not verify owner idle` means the `hc ls --json` probe itself failed, not that the
+terminal is busy. Each fresh connection mints a new session id; an older SESSION fails
+with `session ended: slot was reassigned; run open again`. The owner is restored from the
+slot's `status.json` after a panel restart. Parallel opens wait up to 120s for the open
+lock. An owner terminal that no longer exists (finished terminals are not listed by
+`hc ls`) is never treated as idle, so its slot needs an explicit `close SESSION` or
+Disconnect in the panel. A failed `slots.json` write is shown in slot 1's panel. Slot 1 writes
+`device-global/slots.json`; delete it to make the helper assume a single slot.
+
 ## Debugging sequence
 
 1. Check the installed executable and current process before changing anything.
@@ -56,10 +83,11 @@ Example helper flow, using an already installed app (substitute exact IDs):
 
 ```sh
 node ~/.config/herdr-app/mods/devices/agent.mjs open --device DEVICE_UDID --app APP_BUNDLE_ID
-node ~/.config/herdr-app/mods/devices/agent.mjs run current snapshot -i --compact
+# open prints the session (and slot); use it in place of SESSION below.
+node ~/.config/herdr-app/mods/devices/agent.mjs run SESSION snapshot -i --compact
 # Replace @e1 with the desired control's ref from that fresh snapshot.
-node ~/.config/herdr-app/mods/devices/agent.mjs run current click @e1 --snapshot --compact
-node ~/.config/herdr-app/mods/devices/agent.mjs close current
+node ~/.config/herdr-app/mods/devices/agent.mjs run SESSION click @e1 --snapshot --compact
+node ~/.config/herdr-app/mods/devices/agent.mjs close SESSION
 ```
 
 The reported machine's raw `idb ui tap` failed with
