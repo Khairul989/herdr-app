@@ -1001,7 +1001,11 @@ see `docs/devices-troubleshooting.md` in the herdr-app source repository.
 Devices is a global toolbar panel beside Files, Changes and Notes. It belongs to Herdr,
 not an agent, tab or workspace. Connect a selected simulator, emulator or phone there;
 an app ID is optional for manual device connection. Switching workspaces or hiding the
-panel retains its connection and native stream. Disconnect explicitly to switch devices.
+panel retains its connection and native stream. Disconnect explicitly to switch a slot's device.
+
+The panel has up to four **slots**, each holding one device connection, so parallel agents
+can each drive a different device. When the layout has more than one, a strip of tabs above
+the device name lists them (device name, or "empty"); click one to show it.
 
 ```sh
 node ~/.config/herdr-app/mods/devices/agent.mjs show
@@ -1013,18 +1017,47 @@ node ~/.config/herdr-app/mods/devices/agent.mjs run current key enter --snapshot
 node ~/.config/herdr-app/mods/devices/agent.mjs close current
 ```
 
-`open` selects the shared Devices panel, connects it, and returns its session. Any agent
-can reuse that session or `current`; input stays serialized with the same session lock.
+`open` picks a slot, connects it, and returns its `session` and `slot`. Keep the session:
+it is how you address your device. It picks, in order: the slot already connected to that
+same device (shared, as before); the first empty slot; the least recently used slot whose
+owner is a terminal that is neither working nor blocked (`hc ls --json`), which `open`
+disconnects first, the same way `close` does; else it fails with `DEVICE_IN_USE`, naming
+each slot, device and owner terminal. A slot someone connected by hand in the panel has no
+owner and is never taken over. The owner is the calling terminal (`HC_TERMINAL_ID`) and is
+recorded in the slot's `status.json` as `owner`, next to `slot`; a later agent that shares
+the same device does not move the claim. This deliberately reverses the old rule that
+Devices never reads agent ownership: with a single connection a second agent could only
+ask the user to disconnect the first agent's device, and parallel agents need to work
+without that. Taking over an idle owner's slot ends its app session, so only finished
+agents lose theirs. A slot whose session took a command in the last 60 seconds counts as
+in use whatever its owner's terminal says. If `hc ls` itself fails, `DEVICE_IN_USE` says
+`could not verify owner idle: <reason>` for that slot instead of blaming the terminal. Every
+fresh connection of a slot gets a NEW session id (published in its `status.json`): a SESSION
+from before a release fails with `session ended: slot was reassigned; run open again`, so
+an old holder can never drive the next device; run `open` again. The owner is kept in the
+slot's `status.json` and restored when the panel restarts. Known limit: a slot owned by a
+terminal that has finished is not released (finished terminals are not listed by `hc ls`),
+so the person must disconnect it. Parallel `open` calls queue for up to 120 seconds behind a
+connection in progress. Input on a session stays serialized with the same session lock.
 Coordinate manual/agent input and explicit disconnection. A different active device/app
-is never silently replaced. `open --device EXACT_ID` can connect without an app ID.
-`status` with no session reads the shared connection; `status SESSION` reads a specific one.
+is never silently replaced within a slot. `open --device EXACT_ID` can connect without an app ID.
+`current` works only while exactly one slot is connected; with several it fails and asks
+for an explicit SESSION from `open` or `status`. `status` with no session returns slot 1's
+status plus a `slots` array (slot, opened, session, device, owner, status); `status SESSION`
+reads a specific session.
 For compatibility, explicit `--pane PANE_ID` still opens a legacy sibling device pane.
-The default layout contains `panel-body > devices` with `{mod:"devices",props:{global:true}}`;
-custom layouts need this child and their toolbar's Devices button.
+The default layout contains `panel-body > devices` with `{mod:"devices",props:{global:true}}`
+and the extra slots `devices-2`, `devices-3`, `devices-4` (same mod, `props.slot` 2 to 4).
+Custom layouts need the `devices` child and their toolbar's Devices button; a layout with
+only `devices` has a single slot and works as before. The Devices toolbar button
+highlights and remembers only the first slot's child, so it does not mark slots 2 to 4 as shown.
 `HERDR_APP_HOME` selects the app home; `HERDR_APP_BIN` names an explicit executable.
 Use an absolute Node path when it is absent from PATH. Replies are JSON except --help
 and compact snapshots. Global connection requests/status live under `device-global/`;
-per-session evidence/control files remain under `device-panels/SESSION`.
+per-session evidence/control files remain under `device-panels/SESSION`. Slot 1 uses
+`device-global/`; slot N uses `device-global/slot-N/`. Slot 1 also writes
+`device-global/slots.json`, the slots the layout has, so the helper never selects a slot
+that does not exist.
 
 `run` accepts inspection/input commands and binds the target and session. The native right-side
 viewer streams continuously, including while the agent is idle. Simulator boot stays

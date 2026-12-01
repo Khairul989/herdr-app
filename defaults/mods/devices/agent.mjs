@@ -6,9 +6,11 @@ import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { chooseDevice, mobileDevices, readSigning, result, signingPath, signingVars, target, VERSION } from "./device.js";
+import { MAX_SLOTS, pickSlot, slotChild, slotSubdir } from "./global.js";
 import { runOptions, annotateSnapshot, compactSnapshot, sendKey, shareSheet, simulatorInput, simulatorInspect } from "./interaction.mjs";
 import { ensureKeyboardPatch } from "./backend.mjs";
 
+export { pickSlot };
 export const root = resolve(process.env.HERDR_APP_HOME || join(homedir(), ".config/herdr-app"));
 const cli = join(root, "device-tools/node_modules/agent-device/bin/agent-device.mjs");
 const state = join(root, "device-tools/state");
@@ -87,10 +89,17 @@ export const HELP = `Herdr device testing (agent.mjs)
   devices
   show
   open --device EXACT_ID [--app APP_ID] [--platform ios|android]
+      Picks a slot: the one already on that device, else a free slot, else the least recently
+      used slot whose owner terminal is not working or blocked and took no command in the last
+      60s (released first). A slot a person connected by hand is never taken. A slot gets a new
+      session on every connect: a SESSION from a released slot fails with "session ended".
+      Waits up to 120s for another open in progress. If none qualifies: error DEVICE_IN_USE naming
+      each slot, its device and its owner. Returns the session and slot; keep the session.
   open --device EXACT_ID --app APP_ID --pane PANE_ID (legacy sibling pane)
   run SESSION COMMAND [ARGS] [FLAGS]
   status SESSION
-  status (global connection); use current in place of SESSION for shared input
+  status (slot 1 plus a slots list); current in place of SESSION works only while one slot
+      is connected; with several, pass the SESSION that open or status returned
   close SESSION
   ios-register --device UDID [--team TEAM_ID --bundle RUNNER_BUNDLE_ID]
   --help | -h | help
@@ -197,39 +206,104 @@ async function openPanel(args) {
   throw new Error(`Panel startup timed out. Inspect the Devices pane. Session: ${session}`);
 }
 
-export async function openGlobal(device, appId, { io = fs, command = appCommand, pause = delay, timeout = 600000, refresh = refreshSigningDaemon } = {}) {
-  const directory = join(root, "device-global");
-  await io.mkdir(directory, { recursive: true });
-  const lock = await commandLock(join(directory, "open.lock"), "Another shared-device connection is in progress.", io);
+async function readJson(io, path) {
+  try { return JSON.parse(await io.readFile(path, "utf8")); }
+  catch (error) { if (error.code !== "ENOENT") throw error; return null; }
+}
+
+// Every slot the layout has (slot 1 publishes the list; an unseen layout has only slot 1).
+export async function readSlots(io = fs) {
+  const listed = await readJson(io, join(root, "device-global/slots.json"));
+  const present = new Set([1, ...(Array.isArray(listed) ? listed.filter(n => Number.isInteger(n) && n >= 1 && n <= MAX_SLOTS) : [])]);
+  return Promise.all([...present].sort((a, b) => a - b).map(async slot => {
+    const path = join(root, slotSubdir(slot), "status.json");
+    const status = await readJson(io, path);
+    // status.json is rewritten whenever the panel's connection changes, so its age orders slots by last use.
+    const used = io.stat ? (await io.stat(path).catch(() => null))?.mtimeMs ?? 0 : 0;
+    // drive() touches this file on every command, so its age says whether an agent is mid-work.
+    const lastActive = io.stat && status?.session ? (await io.stat(join(sessionDir(status.session), "active")).catch(() => null))?.mtimeMs ?? 0 : 0;
+    return { slot, status, opened: Boolean(status?.opened), session: status?.session, device: status?.device, owner: status?.owner ?? null, used, lastActive };
+  }));
+}
+
+// A claim may only be taken over when its owner is a terminal that exists and is not mid-turn.
+// `error` is set only when the probe itself failed (hc missing, timeout, unparsable), never for a missing or busy terminal.
+export async function terminalState(owner, run = execute) {
+  let r;
+  try {
+    r = await run("hc", ["ls", "--json"]);
+    const listed = JSON.parse(r.stdout);
+    const found = (listed.terminals ?? []).find(t => t.address === owner);
+    return { idle: Boolean(found) && !["working", "blocked"].includes(found.status) };
+  } catch (error) { return { idle: false, error: String(r?.stderr ?? "").trim() || error.message }; }
+}
+
+export async function terminalIdle(owner, run = execute) {
+  return (await terminalState(owner, run)).idle;
+}
+
+const OPEN_BUSY = "Another shared-device connection is in progress.";
+
+export async function openGlobal(device, appId, { io = fs, command = appCommand, pause = delay, timeout = 600000, refresh = refreshSigningDaemon, idle = terminalState, release = session => drive(session, [], true), owner = process.env.HC_TERMINAL_ID ?? null, lockWait = 120000, now = Date.now } = {}) {
+  const base = join(root, "device-global");
+  await io.mkdir(base, { recursive: true });
+  // Parallel opens queue behind a long connect (a physical iPhone can take minutes) instead of failing at once.
+  let lock;
+  for (let waited = 0; !lock; waited += 500) {
+    cancellation.signal.throwIfAborted();
+    try { lock = await commandLock(join(base, "open.lock"), OPEN_BUSY, io); }
+    catch (error) { if (error.message !== OPEN_BUSY || waited >= lockWait) throw error; await pause(500); }
+  }
   let sessionLock, sessionLockPath;
   try {
-    let existing;
-    try { existing = JSON.parse(await io.readFile(join(directory, "status.json"), "utf8")); }
-    catch (error) { if (error.code !== "ENOENT") throw error; }
-    if (existing?.session) {
-      sessionLockPath = join(sessionDir(existing.session), "agent.lock");
+    const slots = await readSlots(io);
+    const idleOwners = new Map();
+    for (const holder of new Set(slots.filter(s => s.opened && s.owner != null).map(s => s.owner))) {
+      const probe = await idle(holder);
+      idleOwners.set(holder, typeof probe === "boolean" ? { idle: probe } : probe);
+    }
+    // A failed probe is reported as such, not as a busy terminal.
+    for (const s of slots) if (s.opened && s.owner != null) s.probeError = idleOwners.get(s.owner)?.error;
+    const picked = pickSlot(slots, device, { isIdle: holder => idleOwners.get(holder)?.idle === true, now: now() });
+    const chosen = slots.find(s => s.slot === picked.slot);
+    const directory = join(root, slotSubdir(picked.slot));
+    await io.mkdir(directory, { recursive: true });
+    // Selecting fails when this layout has no such slot panel; it runs before anything is released or queued.
+    const select = () => command("layout.select", { stack: "panel-body", child: slotChild(picked.slot) });
+    if (picked.action === "release") {
+      await select();
+      // Same path as `close`; it takes the session lock itself, so none is held here.
+      await release(chosen.session);
+      const freed = Date.now() + 15000;
+      for (;;) {
+        cancellation.signal.throwIfAborted();
+        if (!(await readJson(io, join(directory, "status.json")))?.opened) break;
+        if (Date.now() > freed) throw new Error(`Slot ${picked.slot} did not release. Check the global Devices panel.`);
+        await pause(250);
+      }
+    } else if (chosen.session) {
+      sessionLockPath = join(sessionDir(chosen.session), "agent.lock");
       sessionLock = await commandLock(sessionLockPath, "Another agent command holds the shared device. Wait for it to finish.", io);
     }
+    if (picked.action !== "release") await select();
     // Under the open lock, so no other shared open can race the restart.
     if (device.platform === "ios" && device.kind === "device") await refresh();
     const id = randomUUID();
-    await io.writeFile(join(directory, "request-next.json"), JSON.stringify({ id, node: process.execPath, device: device.id, platform: device.platform, app: appId }));
+    await io.writeFile(join(directory, "request-next.json"), JSON.stringify({ id, node: process.execPath, device: device.id, platform: device.platform, app: appId, owner }));
     await io.rename(join(directory, "request-next.json"), join(directory, "request.json"));
-    await command("layout.select", { stack: "panel-body", child: "devices" });
     await command("layout.show", { id: "panel" });
     const deadline = Date.now() + timeout;
     while (Date.now() < deadline) {
       cancellation.signal.throwIfAborted();
-      let status;
-      try { status = JSON.parse(await io.readFile(join(directory, "status.json"), "utf8")); } catch (error) { if (error.code !== "ENOENT") throw error; }
+      const status = await readJson(io, join(directory, "status.json"));
       if (status?.requestId === id && status.status === "error") throw new Error(status.error);
-      if (status?.requestId === id && status.status === "ready" && status.opened) return { ...status, global: true };
+      if (status?.requestId === id && status.status === "ready" && status.opened) return { ...status, global: true, slot: picked.slot };
       await pause(250);
     }
     throw new Error("Shared device connection timed out. Check the global Devices panel; it must exist in this layout.");
   } finally {
     if (sessionLock) { await sessionLock.close(); await io.unlink(sessionLockPath); }
-    await lock.close(); await io.unlink(join(directory, "open.lock"));
+    await lock.close(); await io.unlink(join(base, "open.lock"));
   }
 }
 
@@ -350,6 +424,12 @@ export async function drive(session, args, close = false, { io = fs, run = execu
       connection.opened = true;
     }
     if (!connection.opened || (close ? connection.status === "busy" : connection.status !== "ready")) throw new Error(connection.error || "The panel has no ready app session.");
+    if (connection.global) {
+      // A global slot gets a new session on every connect; an old SESSION must never reach the new connection.
+      const current = await readJson(io, join(root, slotSubdir(connection.slot), "status.json"));
+      if (current?.session !== session) throw new Error("session ended: slot was reassigned; run open again");
+    }
+    if (!close) await io.writeFile(join(dir, "active"), String(Date.now()));
     if (!close) await prepare(connection.cli);
     const flags = [...target(connection.device, session), "--state-dir", connection.state, "--json"];
     const localSimulator = connection.device.platform === "ios" && connection.device.kind === "simulator";
@@ -452,6 +532,13 @@ export async function drive(session, args, close = false, { io = fs, run = execu
   }
 }
 
+export function currentSession(slots) {
+  const connected = slots.filter(s => s.opened);
+  if (!connected.length) throw new Error("No shared device is connected. Open the global Devices panel first.");
+  if (connected.length > 1) throw new Error(`Several device slots are connected (${connected.map(s => `slot ${s.slot}: ${s.device?.name ?? s.device?.id} session ${s.session}`).join("; ")}). Pass an explicit SESSION from open or status instead of current.`);
+  return connected[0].session;
+}
+
 export async function main(args) {
   if (["--help", "-h", "help"].includes(args[0])) return { help: HELP };
   if (args[0] === "show") {
@@ -460,15 +547,12 @@ export async function main(args) {
     return { global: true };
   }
   if (args[1] === "current" || args[0] === "status" && !args[1]) {
-    let current;
-    try { current = JSON.parse(await fs.readFile(join(root, "device-global/status.json"), "utf8")); }
-    catch (error) {
-      if (error.code !== "ENOENT") throw error;
-      current = { global: true, opened: false, status: "disconnected" };
+    const slots = await readSlots();
+    if (args[0] === "status") {
+      const first = slots.find(s => s.slot === 1)?.status ?? { global: true, opened: false, status: "disconnected" };
+      return { ...first, slots: slots.map(s => ({ slot: s.slot, opened: s.opened, session: s.session ?? null, device: s.device ?? null, owner: s.owner, status: s.status?.status ?? "disconnected" })) };
     }
-    if (args[0] === "status") return current;
-    if (!current.opened) throw new Error("No shared device is connected. Open the global Devices panel first.");
-    args = [args[0], current.session, ...args.slice(2)];
+    args = [args[0], currentSession(slots), ...args.slice(2)];
   }
   if (args[0] === "devices") return { devices: await devices() };
   if (args[0] === "ios-register") return registerIphone(args.slice(1));
@@ -483,7 +567,7 @@ const entry = process.argv[1] ? await fs.realpath(process.argv[1]).catch(() => n
 if (entry && import.meta.url === pathToFileURL(entry).href) {
   const stopWatching = watchCaller();
   main(process.argv.slice(2)).finally(stopWatching).then(data => console.log(data.help ?? data.compact ?? JSON.stringify({ success: true, data }, null, 2))).catch(error => {
-    console.error(JSON.stringify({ success: false, error: { message: error.message } }));
+    console.error(JSON.stringify({ success: false, error: { message: error.message, ...error.code ? { code: error.code } : {} } }));
     process.exitCode = 1;
   });
 }

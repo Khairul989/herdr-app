@@ -94,6 +94,15 @@ export class DeviceSession {
     this.sequence = 0;
   }
 
+  // A global slot gets a new identity on every fresh connect, so a holder of the previous
+  // session string can never address the next connection.
+  setSession(session) {
+    this.session = session;
+    this.frame = null;
+    this.captureKey = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    this.sequence = 0;
+  }
+
   async exclusive(work) {
     if (this.pending) throw new Error("Wait for the current device command to finish.");
     this.pending = true;

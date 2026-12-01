@@ -11,6 +11,9 @@ function find(node, id) {
   return null;
 }
 
+// The Devices panel has one stack child per connection slot: `devices`, `devices-2`, ...
+const isDevices = (id) => id === "devices" || /^devices-[2-9]$/.test(id ?? "");
+
 // Same as the agents mod: drops a status glyph, keeps a leading bracket or quote.
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
 
@@ -64,7 +67,7 @@ export default class Tabs extends View {
   syncPanel(space, panel, body, enabled) {
     if (!space || !panel) return;
     const now = panel.hidden ? null : body?.active ?? null;
-    if (now === "devices") { this.space = space.id; this.pending = null; return; }
+    if (isDevices(now)) { this.space = space.id; this.pending = null; return; }
     if (space.id !== this.space) {
       const first = this.space === undefined;
       this.space = space.id; this.pending = null;
@@ -134,7 +137,7 @@ export default class Tabs extends View {
     if (find(body, "devices") && !enabled.includes("devices")) enabled.push("devices");
     this.syncPanel(space, panel, body, enabled);
     const panelButton = (id, label, icon) => {
-      const on = panel && !panel.hidden && body?.active === id;
+      const on = panel && !panel.hidden && (id === "devices" ? isDevices(body?.active) : body?.active === id);
       return h_flex().id(`panel-${id}`).h(26).px(8).gap(5).flex_none().items_center().rounded(6)
         .text_size(12).bg(on ? t.selected : t.chrome).text_color(on ? t.foreground : t.muted)
         .hover(s => s.bg(t.hover)).on_mouse_down("left", stop)
