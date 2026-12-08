@@ -5029,7 +5029,10 @@ impl AppWindow {
                     cx.stop_propagation();
                 })))
                 .when(o.kind != OverlayKind::Window, |d| d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()))
-                .child(content);
+                .child(content)
+                // Live device views are native and draw above this card: they
+                // hide while it covers them (see device_view::cover).
+                .child(canvas(|b, window, _| mods::device_view::cover(window, b), |_, _, _, _| {}).absolute().size_full());
             match o.kind {
                 OverlayKind::Window => windows.push(self.render_window(o, body, viewport, cx)),
                 OverlayKind::Dialog => overlays.push(
@@ -5683,7 +5686,10 @@ impl Render for AppWindow {
         crate::bench::frame_start();
         crate::terminal::next_frame();
         let visible_copies = self.visible().1.iter().filter_map(|(slot, _)| self.copies.get(slot).map(|copy| copy.id)).collect();
-        mods::device_view::set_occluded(window, &visible_copies, !self.overlays.is_empty() || self.pane_drag.is_some());
+        // Dialogs and popups catch clicks across the whole window, so device views
+        // hide for them; toasts and windows hide only the device views they cover.
+        let catches_window = self.overlays.iter().any(|o| matches!(o.kind, OverlayKind::Dialog | OverlayKind::Popup));
+        mods::device_view::set_occluded(window, &visible_copies, catches_window || self.pane_drag.is_some());
         window.set_rem_size(px(settings::ui_font_size()));
         // A terminal the person clicked into becomes the focused pane.
         let clicked = self
