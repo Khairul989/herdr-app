@@ -11,6 +11,21 @@ pub fn set_occluded(window: &Window, visible: &std::collections::HashSet<u64>, o
     let _ = (window, visible, occluded);
 }
 
+/// An overlay card painted this frame at `bounds` (window coordinates).
+/// Native device views hide only while such a card covers them, so a toast
+/// or window elsewhere leaves the live video alone.
+pub fn cover(window: &Window, bounds: gpui::Bounds<gpui::Pixels>) {
+    #[cfg(target_os = "macos")]
+    macos::cover(window, bounds);
+    #[cfg(not(target_os = "macos"))]
+    let _ = (window, bounds);
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn covered(view: gpui::Bounds<gpui::Pixels>, covers: &[gpui::Bounds<gpui::Pixels>]) -> bool {
+    covers.iter().any(|card| card.intersects(&view))
+}
+
 pub fn return_focus(window: &Window) {
     #[cfg(target_os = "macos")]
     macos::return_focus(window);
@@ -74,6 +89,18 @@ mod retention_tests {
         assert_eq!(super::stream_bounds(screen, hidden), None);
         let fraction = Bounds::new(screen.origin, size(px(359.75), px(600.)));
         assert_eq!(super::stream_bounds(screen, fraction), Some(fraction));
+    }
+
+    #[test]
+    fn only_an_overlapping_card_hides_the_device() {
+        use gpui::{Bounds, point, px, size};
+        let device = Bounds::new(point(px(280.), px(50.)), size(px(615.), px(730.)));
+        let corner_toast = Bounds::new(point(px(905.), px(715.)), size(px(355.), px(70.)));
+        let edge_touching = Bounds::new(point(px(895.), px(50.)), size(px(100.), px(100.)));
+        let window_over = Bounds::new(point(px(600.), px(300.)), size(px(400.), px(200.)));
+        assert!(!super::covered(device, &[]));
+        assert!(!super::covered(device, &[corner_toast, edge_touching]));
+        assert!(super::covered(device, &[corner_toast, window_over]));
     }
 
     #[test]
@@ -142,6 +169,7 @@ mod macos {
         static VIEWS: RefCell<Vec<(gpui::WindowId, u64, Weak<NativeSurface>)>> = const { RefCell::new(Vec::new()) };
         static OWNED: RefCell<super::ViewCache<(u64, gpui::WindowId, String), (String, HostValue), Entity<DeviceView>>> = RefCell::new(super::ViewCache { entries: std::collections::HashMap::new() });
         static OCCLUDED: RefCell<std::collections::HashSet<gpui::WindowId>> = RefCell::new(std::collections::HashSet::new());
+        static COVERS: RefCell<std::collections::HashMap<gpui::WindowId, Vec<Bounds<Pixels>>>> = RefCell::new(std::collections::HashMap::new());
     }
 
     pub fn build(copy: u64, args: ComponentArgs<'_>, window: &mut Window, cx: &mut App) -> gpui::AnyElement {
@@ -173,8 +201,11 @@ mod macos {
     pub fn set_occluded(window: &Window, visible: &std::collections::HashSet<u64>, occluded: bool) {
         let id = window.window_handle().window_id();
         OCCLUDED.with_borrow_mut(|windows| { if occluded { windows.insert(id); } else { windows.remove(&id); } });
-        // Child NSViews draw above the GPU scene. Hide them while a Herdr
-        // overlay is open so they cannot cover or intercept its controls.
+        // Called as the window starts a frame: overlay cards record their
+        // bounds again during prepaint, before device views place themselves.
+        COVERS.with_borrow_mut(|covers| { covers.remove(&id); });
+        // Child NSViews draw above the GPU scene. Hide them while a dialog or
+        // popup is open so they cannot cover or intercept its controls.
         let views: Vec<_> = VIEWS.with_borrow_mut(|views| {
             views.retain(|(_, _, view)| view.strong_count() != 0);
             views.iter().filter(|(owner, _, _)| *owner == id)
@@ -184,6 +215,10 @@ mod macos {
         for (copy, view) in views {
             view.set_visible(view.visible.get() && visible.contains(&copy) && !occluded);
         }
+    }
+
+    pub fn cover(window: &Window, bounds: Bounds<Pixels>) {
+        COVERS.with_borrow_mut(|covers| covers.entry(window.window_handle().window_id()).or_default().push(bounds));
     }
 
     impl DeviceView {
@@ -264,8 +299,9 @@ mod macos {
                     size: LogicalSize::new(f64::from(f32::from(bounds.size.width)), f64::from(f32::from(bounds.size.height))).into(),
                 });
                 let occluded = OCCLUDED.with_borrow(|windows| windows.contains(&window.window_handle().window_id()));
-                surface.visible.set(visible);
-                surface.set_visible(visible && !occluded);
+                let covered = COVERS.with_borrow(|covers| covers.get(&window.window_handle().window_id()).is_some_and(|cards| super::covered(bounds, cards)));
+                surface.visible.set(visible && !covered);
+                surface.set_visible(visible && !covered && !occluded);
             }
         }
     }
