@@ -45,6 +45,26 @@ test('Devices toolbar stays selected across workspace switches without per-works
  for(const slot of [2,3,4])expect(find(root,`devices-${slot}`).content).toEqual({mod:'devices',props:{global:true,slot}});expect(find(root,'panel-body').children.map(c=>c.id)).toEqual(expect.arrayContaining(['devices','devices-2','devices-3','devices-4']));expect(source).toContain('panelButton("devices", "Devices"');
 });
 
+test('Devices stays open across workspace switches in the sheet tab row, which the main layout uses',async()=>{
+ const source=(await readFile(new URL('../defaults/mods/sheet-tabs/main.js',import.meta.url),'utf8')).replace(/^import [^;]*;\n/gm,'').replace('export default class Tabs','class Tabs');
+ const commands=[];const store=new Map([['panels',JSON.stringify({s2:'files'})]]);
+ const localStorage={getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,v)};
+ const Tabs=new Function('View','run','checking','localStorage','ScrollHandle',source+';return Tabs;')(class{},(...args)=>commands.push(args),()=>false,localStorage,class{});
+ const cx={timer:{after:()=>{}},notify:()=>{}};
+ for(const active of ['devices','devices-2']){
+  const tabs=new Tabs();tabs.space='s1';
+  tabs.syncPanel({id:'s2'},{hidden:false},{active},['files','devices'],cx);
+  expect(commands).toEqual([]);expect(tabs.space).toBe('s2');expect(JSON.parse(store.get('panels'))).toEqual({s2:'files'});
+ }
+ // Control: with Changes open, the same switch restores s2's saved Files panel, so the probe can fail.
+ const tabs=new Tabs();tabs.space='s1';
+ tabs.syncPanel({id:'s2'},{hidden:false},{active:'changes'},['files','changes','devices'],cx);
+ expect(commands.map(c=>c[0])).toEqual(['layout.select','layout.show']);
+ expect(source).toContain('id === "devices" ? isDevices(body?.active)');expect(source).toContain('panelButton("devices", "Devices"');
+ const root=JSON.parse(await readFile(new URL('../defaults/layouts/main.json',import.meta.url),'utf8'));
+ expect(JSON.stringify(root)).toContain('"mod":"sheet-tabs"');
+});
+
 // Slots: parallel agents each drive their own device. This deliberately reverses the old stance that
 // Devices never reads agent ownership: with one slot a second agent had to ask the user to disconnect.
 const dev=(id:string,name=id)=>({id,name,platform:'ios',kind:'simulator'});
