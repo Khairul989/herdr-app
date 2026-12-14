@@ -1392,6 +1392,9 @@ Physical iPhones retain labelled captures and agent controls alongside the optio
 operate a session concurrently. Agent panel connections and preview handoffs live in
 `device-panels/<session>/`; evidence PNGs live in `device-previews/<session>/`; device-tool
 state lives in `device-tools/state/`. The same panel restores its session on reload.
+Live-view reconnects, reloads and capture restarts are logged one JSON line each to
+`device-tools/live/events-<platform>-<device>.jsonl` (rotated to `.jsonl.1`); read it when a user reports
+the view reconnecting.
 No simulator is powered off by the mod.
 
 ### Terminal link handlers
