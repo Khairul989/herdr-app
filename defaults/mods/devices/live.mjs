@@ -1,6 +1,6 @@
 // One continuous device stream per panel. Device lifecycle remains with the agent's session.
 import { spawn } from 'node:child_process';
-import { readFile, realpath, mkdir, writeFile, rename, unlink } from 'node:fs/promises';
+import { readFile, realpath, mkdir, writeFile, rename, unlink, appendFile, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { delimiter } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -106,7 +106,7 @@ export class LiveHub {
 
 // The browser origin survives a capture-host crash. Only this session's owned
 // server is restarted; the simulator and the app running inside it are untouched.
-export async function serveLive(hub, { proxy = streamProxy, retryMs = 1000 } = {}) {
+export async function serveLive(hub, { proxy = streamProxy, retryMs = 1000, onEvent = () => {} } = {}) {
   await hub.start();
   let closed = false, recycling = false, timer, attempts = 0;
   const watch = () => {
@@ -130,10 +130,31 @@ export async function serveLive(hub, { proxy = streamProxy, retryMs = 1000 } = {
     finally { recycling = false; if (!closed && !hub.child) retry(); }
   };
   let gateway;
-  try { gateway = await proxy(() => hub.url, { onStall: recycle, device: hub.device, platform: hub.platform }); }
+  try { gateway = await proxy(() => hub.url, { onStall: recycle, onEvent, device: hub.device, platform: hub.platform }); }
   catch (error) { await hub.stop(); throw error; }
   watch();
   return { url: gateway.url, async stop() { closed = true; clearTimeout(timer); await gateway.close(); await hub.stop(); } };
+}
+
+// Viewer reconnects, reloads and capture restarts, one JSON line each, so a
+// reported glitch can be matched to its cause afterwards. Kept to ~512 KB.
+// One file per device: each panel slot runs its own process, and this queue
+// only orders writes within one. Not `.json`: that suffix marks registrations.
+export function eventLog(hub, { limit = 512 * 1024, clock = () => new Date() } = {}) {
+  const path = join(hub.toolsRoot, 'live', `events-${hub.platform}-${hub.device}.jsonl`);
+  let queue = Promise.resolve();
+  const write = async line => {
+    await mkdir(dirname(path), { recursive: true });
+    const size = await stat(path).then(info => info.size, () => 0);
+    if (size + line.length > limit) await rename(path, `${path}.1`).catch(() => {});
+    await appendFile(path, line);
+  };
+  const log = record => {
+    const line = `${JSON.stringify({ at: clock().toISOString(), device: hub.device, platform: hub.platform, ...record })}\n`;
+    queue = queue.then(() => write(line)).catch(() => {});
+    return queue;
+  };
+  return { path, log };
 }
 
 export async function registerLive(hub, service) {
@@ -161,7 +182,7 @@ if (entry && import.meta.url === pathToFileURL(entry).href) {
   process.stdin.on('end', close);
   process.on('SIGTERM', close);
   process.on('SIGINT', close);
-  serveLive(hub).then(async value => {
+  serveLive(hub, { onEvent: eventLog(hub).log }).then(async value => {
     service = value;
     if (closing) { await service.stop(); return; }
     // Agent screenshots must reuse this capture instead of starting/stopping

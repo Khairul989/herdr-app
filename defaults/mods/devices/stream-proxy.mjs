@@ -3,10 +3,11 @@
 import { createServer, request } from 'node:http';
 import { readFile } from 'node:fs/promises';
 
-export async function streamProxy(target, { client = new URL('./stream-client.js', import.meta.url), read = readFile, onStall = () => {}, clock = Date.now, device, platform } = {}) {
+export async function streamProxy(target, { client = new URL('./stream-client.js', import.meta.url), read = readFile, onStall = () => {}, onEvent = () => {}, clock = Date.now, device, platform } = {}) {
   const script = await read(client, 'utf8');
   const sockets = new Set();
   let clientState = null, healthyAt = clock(), recoveryAt = 0;
+  const pages = new Map(); // page id -> last status
   const destination = (address, path) => {
     const url = new URL(address), relative = new URL(path, 'http://device.invalid');
     url.pathname = relative.pathname; url.search = relative.search;
@@ -32,11 +33,21 @@ export async function streamProxy(target, { client = new URL('./stream-client.js
           if (!Number.isSafeInteger(value.frames) || value.frames < 0 || !['live', 'connecting', 'reconnecting'].includes(value.status)) throw new Error('Invalid video status');
           const now = clock();
           if (value.status === 'live' && value.paintAgeMs < 2000 && (value.page !== clientState?.page || value.frames > clientState.frames)) healthyAt = now;
+          // Record only changes (new page, new status) so a quiet viewer logs nothing.
+          // Two viewers on one proxy alternate reports, so track each page's own status.
+          const fresh = !pages.has(value.page), changed = pages.get(value.page) !== value.status;
+          if (fresh && pages.size >= 64) pages.clear();
+          pages.set(value.page, value.status);
+          if (changed) {
+            onEvent({ event: fresh ? 'page' : 'status', page: value.page, status: value.status, frames: value.frames,
+              visible: value.visible, paintAgeMs: value.paintAgeMs ?? null, sinceResumeMs: value.sinceResumeMs ?? null });
+          }
           clientState = { page: value.page, frames: value.frames, status: value.status, visible: value.visible, paintAgeMs: value.paintAgeMs, receivedAt: now, userAgent: incoming.headers['user-agent'] || '' };
           reply();
           // A decoder reconnect cannot repair an unresponsive capture host.
           // Only recycle our host after visible video has remained stalled.
           if (value.visible === true && value.status === 'reconnecting' && now - healthyAt > 10000 && now - recoveryAt > 15000) {
+            onEvent({ event: 'recycle', page: value.page, sinceHealthyMs: now - healthyAt });
             recoveryAt = now; healthyAt = now; Promise.resolve().then(onStall).catch(() => {});
           }
         } catch { outgoing.writeHead(400); outgoing.end('Invalid video status'); }

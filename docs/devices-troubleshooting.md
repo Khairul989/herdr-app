@@ -19,7 +19,8 @@ This is a debugging map and a record of observed behavior, not a release notice.
 
 The viewer remains a continuous video stream. The retained frame is only a
 reconnection overlay, not a screenshot polling replacement. The client detects
-missing paints after roughly 3.5 seconds (12 seconds for an initial frame).
+missing paints after roughly 3.5 seconds (12 seconds for an initial frame) of
+visible time; time the page spends hidden or throttled restarts that clock.
 Visible stale health reports can trigger worker replacement after 10 seconds,
 with a 15-second recovery cooldown. These are detection thresholds, not a
 recovery-time guarantee; the forced unresponsive-host probe took about 25
@@ -71,6 +72,9 @@ Disconnect in the panel. A failed `slots.json` write is shown in slot 1's panel.
    frames, frame age, visibility and user agent. Compare successive reports
    from the same page; a loaded page or successful screenshot does not prove
    video is advancing. Check native WKWebView evidence separately from Chrome.
+   Past reconnects are in `device-tools/live/events-<platform>-<device>.jsonl`: each new viewer page,
+   status change and capture restart, with frame age, visibility and
+   `sinceResumeMs` (time since the page was last hidden or throttled).
 4. Obtain a fresh snapshot and use its current ref. Coordinate input with the
    person and other agents. Do not retry a financial or other consequential
    action merely because the caller timed out.

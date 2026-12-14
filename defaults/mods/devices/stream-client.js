@@ -4,7 +4,10 @@
 (() => {
   if (window.__herdrVideo) return;
   const state = window.__herdrVideo = { frames: 0, lastFrame: 0, status: 'connecting', page: Date.now() };
-  const started = performance.now(), controllers = new Set();
+  // Frames are expected since this moment: the start, the last paint, or the
+  // page becoming able to paint again.
+  let waitingSince = performance.now(), lastTick = waitingSince, resumedAt = null;
+  const controllers = new Set();
   let retained, retainedAt = 0, overlay, label, image, retrying = false;
   const drawFrame = CanvasRenderingContext2D.prototype.drawImage;
   const savedFrame = 'herdr-device-last-frame';
@@ -36,7 +39,7 @@
         drawFrame.call(retained.getContext('2d'), target, 0, 0); retainedAt = performance.now();
       }
     } catch {}
-    state.frames++; state.lastFrame = performance.now(); state.status = 'live'; retrying = false;
+    state.frames++; state.lastFrame = waitingSince = performance.now(); state.status = 'live'; retrying = false;
     if (overlay) overlay.style.display = 'none';
   };
   for (const method of ['drawImage', 'putImageData']) {
@@ -62,9 +65,17 @@
       }), { status: response.status, statusText: response.statusText, headers: response.headers });
     } catch (error) { release(); throw error; }
   };
+  const report = () => fetchOriginal('/_herdr/stream-health', { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ page: state.page, frames: state.frames, status: state.status, visible: !document.hidden,
+      paintAgeMs: state.lastFrame ? performance.now() - state.lastFrame : null,
+      sinceResumeMs: resumedAt === null ? null : performance.now() - resumedAt }),
+    signal: AbortSignal.timeout(1500),
+  }).catch(() => {});
   const recover = async () => {
     if (retrying) return;
     retrying = true; state.status = 'reconnecting';
+    // Report now: the reload below can come before the next periodic report.
+    report();
     try { if (retained) sessionStorage.setItem(savedFrame, retained.toDataURL('image/jpeg', 0.7)); } catch {}
     show('Reconnecting device video…');
     for (const controller of controllers) controller.abort();
@@ -79,18 +90,19 @@
     location.reload();
   };
   const timer = setInterval(() => {
-    if (document.hidden) return;
+    const now = performance.now(), suspended = document.hidden || now - lastTick > 2000;
+    lastTick = now;
+    // A hidden or throttled page paints nothing, so that time is not a stall.
+    // An established reconnect keeps its clock so a blip cannot delay the reload.
+    if (suspended) { resumedAt = now; if (state.status !== 'reconnecting') waitingSince = now; return; }
     if (document.body?.dataset.herdrReconnecting === 'true') { recover(); return; }
-    if (state.lastFrame ? performance.now() - state.lastFrame > 3500 : performance.now() - started > 12000) recover();
+    if (now - waitingSince > (state.lastFrame ? 3500 : 12000)) recover();
     else if (!state.lastFrame) show('Connecting device video…');
   }, 500);
   // The host can verify painted-frame progress in its actual native WebView,
   // independently of capture-server liveness or a separate browser probe.
-  const reporting = setInterval(() => {
-    fetchOriginal('/_herdr/stream-health', { method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ page: state.page, frames: state.frames, status: state.status, visible: !document.hidden, paintAgeMs: state.lastFrame ? performance.now() - state.lastFrame : null }),
-      signal: AbortSignal.timeout(1500),
-    }).catch(() => {});
-  }, 2000);
+  const reporting = setInterval(report, 2000);
+  // Start the clock when the page is shown, not at the next periodic check.
+  addEventListener('visibilitychange', () => { if (document.hidden) return; const now = performance.now(); lastTick = resumedAt = now; if (state.status !== 'reconnecting') waitingSince = now; });
   addEventListener('pagehide', () => { clearInterval(reporting); clearInterval(timer); for (const controller of controllers) controller.abort(); }, { once: true });
 })();
