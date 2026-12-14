@@ -155,3 +155,52 @@ test('visible stalled video recycles only its owned host, with a cooldown and cr
     const foreign=await fetch(health,{method:'POST',headers:{origin:'https://outside.invalid'},body:'{}'});expect(foreign.status).toBe(403);
   }finally{await proxy.close();}
 });
+
+// Runs the real viewer script against a manual clock: `advance` fires its
+// 500 ms checks, `paint` draws a frame, `hidden` mimics a covered window.
+function viewerClient() {
+  const source = require('node:fs').readFileSync(require('node:path').join(import.meta.dir, '../defaults/mods/devices/stream-client.js'), 'utf8');
+  // A real page's clock is past zero by its first paint; 0 would read as "never painted".
+  let now = 1000, reloads = 0, reconnected = false;
+  const intervals: { fn: () => void, every: number, next: number }[] = [];
+  const element = () => ({ style: {}, dataset: {}, append() {}, prepend() {}, setAttribute() {}, isConnected: true, width: 0, height: 0, getContext: () => ({}) });
+  const document: any = { hidden: false, body: { ...element(), dataset: {} }, createElement: element };
+  class Ctx { canvas: any; drawImage() {} putImageData() {} }
+  const window: any = { fetch: async () => ({ json: async () => ({ available: true }) }) };
+  const run = new Function('window', 'document', 'performance', 'setInterval', 'setTimeout', 'location', 'sessionStorage', 'CanvasRenderingContext2D', 'addEventListener', 'AbortSignal', source);
+  run(window, document, { now: () => now }, (fn: () => void, every: number) => intervals.push({ fn, every, next: now + every }),
+    (fn: () => void) => fn(), { reload: () => reloads++ }, { setItem() {}, getItem: () => null }, Ctx, () => {}, { timeout: () => undefined });
+  const canvas = { width: 1206, height: 2622, isConnected: true };
+  return {
+    document, reloads: () => reloads, reconnected: () => reconnected, status: () => window.__herdrVideo.status,
+    paint() { const ctx = new Ctx(); ctx.canvas = canvas; ctx.drawImage(); },
+    async advance(ms: number, step = 500) {
+      for (const end = now + ms; now < end;) { now = Math.min(end, now + step); for (const t of intervals) while (t.next <= now) { t.next += t.every; t.fn(); } reconnected ||= window.__herdrVideo.status === 'reconnecting'; await Promise.resolve(); }
+    },
+  };
+}
+
+test('video that was hidden is not treated as stalled when it becomes visible again', async () => {
+  const client = viewerClient();
+  client.paint(); await client.advance(1000);
+  client.document.hidden = true; await client.advance(10000);
+  client.document.hidden = false; await client.advance(1000); client.paint();
+  expect(client.reconnected()).toBe(false);
+  expect(client.reloads()).toBe(0);
+});
+
+test('a page whose checks were throttled restarts its stall clock instead of reconnecting', async () => {
+  const client = viewerClient();
+  client.paint(); await client.advance(1000);
+  await client.advance(10000, 10000); // one late tick, as when the window is occluded
+  await client.advance(1000); client.paint();
+  expect(client.reconnected()).toBe(false);
+  expect(client.reloads()).toBe(0);
+});
+
+test('visible video that stops painting still reconnects', async () => {
+  const client = viewerClient();
+  client.paint(); await client.advance(5000);
+  expect(client.reconnected()).toBe(true);
+  expect(client.reloads()).toBe(1);
+});

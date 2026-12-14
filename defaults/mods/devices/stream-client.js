@@ -4,7 +4,10 @@
 (() => {
   if (window.__herdrVideo) return;
   const state = window.__herdrVideo = { frames: 0, lastFrame: 0, status: 'connecting', page: Date.now() };
-  const started = performance.now(), controllers = new Set();
+  // Frames are expected since this moment: the start, the last paint, or the
+  // page becoming able to paint again.
+  let waitingSince = performance.now(), lastTick = waitingSince;
+  const controllers = new Set();
   let retained, retainedAt = 0, overlay, label, image, retrying = false;
   const drawFrame = CanvasRenderingContext2D.prototype.drawImage;
   const savedFrame = 'herdr-device-last-frame';
@@ -36,7 +39,7 @@
         drawFrame.call(retained.getContext('2d'), target, 0, 0); retainedAt = performance.now();
       }
     } catch {}
-    state.frames++; state.lastFrame = performance.now(); state.status = 'live'; retrying = false;
+    state.frames++; state.lastFrame = waitingSince = performance.now(); state.status = 'live'; retrying = false;
     if (overlay) overlay.style.display = 'none';
   };
   for (const method of ['drawImage', 'putImageData']) {
@@ -79,9 +82,12 @@
     location.reload();
   };
   const timer = setInterval(() => {
-    if (document.hidden) return;
+    const now = performance.now(), suspended = document.hidden || now - lastTick > 2000;
+    lastTick = now;
+    // A hidden or throttled page paints nothing, so that time is not a stall.
+    if (suspended) { waitingSince = now; return; }
     if (document.body?.dataset.herdrReconnecting === 'true') { recover(); return; }
-    if (state.lastFrame ? performance.now() - state.lastFrame > 3500 : performance.now() - started > 12000) recover();
+    if (now - waitingSince > (state.lastFrame ? 3500 : 12000)) recover();
     else if (!state.lastFrame) show('Connecting device video…');
   }, 500);
   // The host can verify painted-frame progress in its actual native WebView,
