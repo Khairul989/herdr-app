@@ -1262,6 +1262,26 @@ per-session evidence/control files remain under `device-panels/SESSION`. Slot 1 
 `device-global/slots.json`, the slots the layout has, so the helper never selects a slot
 that does not exist.
 
+`steps SESSION FILE|- [--timeout MS]` runs a list of `run` commands, one per line, in one
+call. Prefer it to separate `run` calls once you know the labels, and keep the file to
+repeat the check later:
+
+```sh
+node ~/.config/herdr-app/mods/devices/agent.mjs steps current - <<'STEPS'
+# lines starting with # are notes
+click label="Account"
+wait label="Log Out" 5000
+wait absent label="Loading"
+STEPS
+```
+
+`click`, `press`, `fill`, `get` and `is` wait (8 seconds, or `--timeout`) until their selector
+matches one visible element that has stopped moving (`is hidden` and `is absent` check at once), so fixed sleeps are rarely needed; `wait 500`
+is there when one is. Refs are refused because they expire after each step. The whole file is
+checked before the first line runs. It prints one line per step, stops at the first failure with
+exit 1, and ends with the final screen and one evidence PNG; steps in between save none. End with
+a `wait` for the state you expect: tapping without checking the result proves nothing.
+
 `run` accepts inspection/input commands and binds the target and session. The native right-side
 viewer streams continuously, including while the agent is idle. Simulator boot stays
 headless: Herdr boots iOS runtimes through simctl and never needs a DeviceHub window.

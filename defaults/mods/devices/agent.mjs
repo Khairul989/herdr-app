@@ -5,10 +5,12 @@ import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
+import { setTimeout as sleep } from "node:timers/promises";
 import { chooseDevice, mobileDevices, readSigning, result, signingPath, signingVars, target, VERSION } from "./device.js";
 import { MAX_SLOTS, pickSlot, slotChild, slotSubdir } from "./global.js";
 import { runOptions, annotateSnapshot, compactSnapshot, sendKey, shareSheet, simulatorInput, simulatorInspect } from "./interaction.mjs";
 import { ensureKeyboardPatch } from "./backend.mjs";
+import { parseSteps, runSteps, stepsReport } from "./steps.mjs";
 
 export { pickSlot };
 export const root = resolve(process.env.HERDR_APP_HOME || join(homedir(), ".config/herdr-app"));
@@ -97,6 +99,10 @@ export const HELP = `Herdr device testing (agent.mjs)
       each slot, its device and its owner. Returns the session and slot; keep the session.
   open --device EXACT_ID --app APP_ID --pane PANE_ID (legacy sibling pane)
   run SESSION COMMAND [ARGS] [FLAGS]
+  steps SESSION FILE|- [--timeout MS]
+      Runs one command per line in a single call and prints a trace plus the final screen.
+      Stops at the first failure (exit 1). Prefer it over separate run calls once the
+      labels are known; keep the file to repeat the check.
   status SESSION
   status (slot 1 plus a slots list); current in place of SESSION works only while one slot
       is connected; with several, pass the SESSION that open or status returned
@@ -124,6 +130,10 @@ Multiple key=value terms in one quoted selector narrow the same target.
   run SESSION wait 'label="Loaded"' 3000
   run SESSION find "Share Code Link"          (lookup only)
   run SESSION find "Share Code Link" click    (explicit tap)
+Steps: same commands as run, selectors only (refs expire). # starts a comment line.
+  click label="Account"          waits until the target is present and still, then taps
+  fill id="search" "shopee"
+  wait label="Log Out" 5000      wait absent label="Loading"      wait 500
 Use keyboard enter on physical iPhones. Hardware keys use simulator HID or Android
 keyevents, never text control characters. Session/device overrides are forbidden.
 Refs expire after input. Copy new refs from snapshot or the returned snapshot field.
@@ -405,12 +415,33 @@ export async function commandLock(path, message, io = fs) {
   } finally { await recovery.close(); await io.unlink(recoveryPath); }
 }
 
-export async function drive(session, args, close = false, { io = fs, run = execute, prepare = ensureKeyboardPatch, keyInput = sendKey, simInput = simulatorInput, simInspect = simulatorInspect } = {}) {
+const SESSION_BUSY = "Another agent command holds this session. Wait for it to finish.";
+
+// Many commands under one lock, with one evidence capture at the end.
+export async function driveSteps(session, args, { io = fs, each = drive, ...deps } = {}) {
+  const [file, flag, limit, ...rest] = args;
+  if (!file || rest.length || flag !== undefined && (flag !== "--timeout" || !/^\d+$/.test(limit ?? ""))) throw new Error("steps SESSION FILE|- [--timeout MS]");
+  const steps = parseSteps(await io.readFile(file === "-" ? "/dev/stdin" : file, "utf8"), line => actionArgs(runOptions(line).command));
+  const dir = sessionDir(session);
+  const lock = await commandLock(join(dir, "agent.lock"), SESSION_BUSY, io);
+  try {
+    return await runSteps(steps, { ...limit && { timeout: Number(limit) }, pause: ms => sleep(ms, undefined, { signal: cancellation.signal }), call: (command, evidence = false) => {
+      cancellation.signal.throwIfAborted();
+      return each(session, command, false, { io, ...deps, held: true, evidence });
+    } });
+  } finally {
+    await lock.close();
+    await io.unlink(join(dir, "agent.lock"));
+  }
+}
+
+export async function drive(session, args, close = false, { io = fs, run = execute, prepare = ensureKeyboardPatch, keyInput = sendKey, simInput = simulatorInput, simInspect = simulatorInspect, held = false, evidence = true } = {}) {
   const dir = sessionDir(session);
   const options = close ? { command: [] } : runOptions(args);
   if (!close) actionArgs(options.command);
   // Agents sharing a panel must not interleave their input and screenshots.
-  const lock = await commandLock(join(dir, "agent.lock"), "Another agent command holds this session. Wait for it to finish.", io);
+  // `held`: driveSteps already owns the lock for its whole run.
+  const lock = held ? null : await commandLock(join(dir, "agent.lock"), SESSION_BUSY, io);
   try {
     const connection = JSON.parse(await io.readFile(join(dir, "status.json"), "utf8"));
     if (close && !connection.opened && connection.status === "detached" && connection.device) {
@@ -499,11 +530,13 @@ export async function drive(session, args, close = false, { io = fs, run = execu
       await io.writeFile(join(dir, "closed.json"), JSON.stringify({ session }));
       return { session, closed: true, result: data };
     }
-    await invoke(["screenshot", join(dir, "screen-next.png")]);
-    await io.rename(join(dir, "screen-next.png"), join(dir, "screen.png"));
     const revision = randomUUID();
-    await io.writeFile(join(dir, "preview-next.json"), JSON.stringify({ revision }));
-    await io.rename(join(dir, "preview-next.json"), join(dir, "preview.json"));
+    if (evidence) {
+      await invoke(["screenshot", join(dir, "screen-next.png")]);
+      await io.rename(join(dir, "screen-next.png"), join(dir, "screen.png"));
+      await io.writeFile(join(dir, "preview-next.json"), JSON.stringify({ revision }));
+      await io.rename(join(dir, "preview-next.json"), join(dir, "preview.json"));
+    }
     let snapshot, snapshotError;
     // HID/ADB input bypasses the backend's mutation journal. Always advance its
     // ref generation after these keys so old refs cannot silently remain valid.
@@ -527,8 +560,10 @@ export async function drive(session, args, close = false, { io = fs, run = execu
     }
     return output;
   } finally {
-    await lock.close();
-    await io.unlink(join(dir, "agent.lock"));
+    if (lock) {
+      await lock.close();
+      await io.unlink(join(dir, "agent.lock"));
+    }
   }
 }
 
@@ -558,15 +593,20 @@ export async function main(args) {
   if (args[0] === "ios-register") return registerIphone(args.slice(1));
   if (args[0] === "open") return openPanel(args.slice(1));
   if (args[0] === "run" && args[1]) return drive(args[1], args.slice(2));
+  if (args[0] === "steps" && args[1]) {
+    const report = await driveSteps(args[1], args.slice(2));
+    if (!report.ok) process.exitCode = 1;
+    return { text: stepsReport(report) };
+  }
   if (args[0] === "close" && args[1]) return drive(args[1], [], true);
   if (args[0] === "status" && args[1]) return readStatus(args[1]);
-  throw new Error("Usage: agent.mjs show | devices | ios-register --device UDID | open --device ID [--app APP] | run current|SESSION <command> [args] | status [SESSION] | close current|SESSION. Run --help for details.");
+  throw new Error("Usage: agent.mjs show | devices | ios-register --device UDID | open --device ID [--app APP] | run current|SESSION <command> [args] | steps current|SESSION FILE|- | status [SESSION] | close current|SESSION. Run --help for details.");
 }
 
 const entry = process.argv[1] ? await fs.realpath(process.argv[1]).catch(() => null) : null;
 if (entry && import.meta.url === pathToFileURL(entry).href) {
   const stopWatching = watchCaller();
-  main(process.argv.slice(2)).finally(stopWatching).then(data => console.log(data.help ?? data.compact ?? JSON.stringify({ success: true, data }, null, 2))).catch(error => {
+  main(process.argv.slice(2)).finally(stopWatching).then(data => console.log(data.help ?? data.text ?? data.compact ?? JSON.stringify({ success: true, data }, null, 2))).catch(error => {
     console.error(JSON.stringify({ success: false, error: { message: error.message, ...error.code ? { code: error.code } : {} } }));
     process.exitCode = 1;
   });
