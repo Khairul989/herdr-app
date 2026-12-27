@@ -5,7 +5,16 @@ import { compactSnapshot } from "./interaction.mjs";
 const TARGETED = ["click", "press", "fill", "get", "is"];
 // The simulator returns a rectangle's keys in random order, so compare the values.
 const position = rect => rect ? [rect.x, rect.y, rect.width, rect.height].join() : "unknown";
-const isSelector = arg => /^(label|id|role|value|visible|text)=/.test(arg ?? "");
+const isSelector = arg => /^(label|id|role|value|visible|text|hidden|editable|selected|focused|enabled|hittable|appname|windowtitle)=/.test(arg ?? "");
+const isRef = arg => /^@e?\d/.test(arg ?? "");
+const isTime = arg => /^\d+$/.test(arg ?? "");
+function validWait([, ...rest]) {
+  if (isTime(rest[0])) return rest.length === 1;
+  const [selector, limit, ...extra] = rest[0] === "absent" ? rest.slice(1) : rest;
+  return isSelector(selector) && (limit === undefined || isTime(limit)) && !extra.length;
+}
+// These assert that the target is not on screen, so there is nothing to wait for.
+const assertsGone = args => args[0] === "is" && args.slice(1, 3).some(arg => arg === "hidden" || arg === "absent");
 
 // Shell-like words. A quote opening a word is stripped; one inside it (label="Log Out") is kept.
 export function splitStep(line) {
@@ -33,9 +42,11 @@ export function parseSteps(text, check = args => args) {
     if (!line || line.startsWith("#")) return;
     try {
       const args = splitStep(line);
-      if (args.some(arg => /^@e?\d/.test(arg))) throw new Error("refs expire after each step; use a selector such as label=\"Log Out\"");
+      // The text to enter may look like a ref.
+      const targets = args[0] === "type" ? [] : args[0] === "fill" ? args.slice(1, 2) : args;
+      if (targets.some(isRef)) throw new Error("refs expire after each step; use a selector such as label=\"Log Out\"");
       if (args.some(arg => ["--snapshot", "--compact"].includes(arg))) throw new Error("steps already returns the final screen; remove --snapshot/--compact");
-      if (args[0] === "wait" && !/^\d+$/.test(args[1] ?? "") && !isSelector(args[1] === "absent" ? args[2] : args[1])) throw new Error("use wait MS, wait SELECTOR [MS] or wait absent SELECTOR [MS]");
+      if (args[0] === "wait" && !validWait(args)) throw new Error("use wait MS, wait SELECTOR [MS] or wait absent SELECTOR [MS]");
       check(args);
       steps.push({ line: index + 1, text: line, args });
     } catch (error) { throw new Error(`Line ${index + 1}: ${error.message}`); }
@@ -74,8 +85,9 @@ export async function runSteps(steps, { call, timeout = 8000, pause = ms => new 
   };
   const vanish = (selector, limit) => until(limit, async () => {
     const { node, error } = await look(selector);
-    // Only "nothing matches" proves absence; several matches or a failed read do not.
-    return { ok: error ? /absent|not found|no match|did not match/i.test(error.message) : node.visible === false };
+    // Only "nothing matches" proves absence (simulator, then backend wording); several
+    // matches or a failed read, such as "device not found", do not.
+    return { ok: error ? /target is absent|^Selector did not match/i.test(error.message) : node.visible === false };
   }, () => `${selector} still present after ${limit} ms`);
 
   const trace = [];
@@ -85,10 +97,10 @@ export async function runSteps(steps, { call, timeout = 8000, pause = ms => new 
       if (args[0] === "wait") {
         const absent = args[1] === "absent";
         const [selector, limit] = absent ? args.slice(2) : args.slice(1);
-        if (/^\d+$/.test(selector)) await pause(Number(selector));
+        if (isTime(selector)) await pause(Number(selector));
         else await (absent ? vanish : appear)(selector, Number(limit ?? timeout));
       } else {
-        const selector = TARGETED.includes(args[0]) && args.slice(1).find(isSelector);
+        const selector = TARGETED.includes(args[0]) && !assertsGone(args) && args.slice(1).find(isSelector);
         if (selector) await appear(selector, timeout);
         await call(args);
       }

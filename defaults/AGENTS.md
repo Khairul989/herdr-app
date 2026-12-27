@@ -1276,7 +1276,7 @@ STEPS
 ```
 
 `click`, `press`, `fill`, `get` and `is` wait (8 seconds, or `--timeout`) until their selector
-matches one visible element that has stopped moving, so fixed sleeps are rarely needed; `wait 500`
+matches one visible element that has stopped moving (`is hidden` and `is absent` check at once), so fixed sleeps are rarely needed; `wait 500`
 is there when one is. Refs are refused because they expire after each step. The whole file is
 checked before the first line runs. It prints one line per step, stops at the first failure with
 exit 1, and ends with the final screen and one evidence PNG; steps in between save none. End with

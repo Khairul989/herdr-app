@@ -5,6 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
+import { setTimeout as sleep } from "node:timers/promises";
 import { chooseDevice, mobileDevices, readSigning, result, signingPath, signingVars, target, VERSION } from "./device.js";
 import { MAX_SLOTS, pickSlot, slotChild, slotSubdir } from "./global.js";
 import { runOptions, annotateSnapshot, compactSnapshot, sendKey, shareSheet, simulatorInput, simulatorInspect } from "./interaction.mjs";
@@ -424,7 +425,7 @@ export async function driveSteps(session, args, { io = fs, each = drive, ...deps
   const dir = sessionDir(session);
   const lock = await commandLock(join(dir, "agent.lock"), SESSION_BUSY, io);
   try {
-    return await runSteps(steps, { ...limit && { timeout: Number(limit) }, call: (command, evidence = false) => {
+    return await runSteps(steps, { ...limit && { timeout: Number(limit) }, pause: ms => sleep(ms, undefined, { signal: cancellation.signal }), call: (command, evidence = false) => {
       cancellation.signal.throwIfAborted();
       return each(session, command, false, { io, ...deps, held: true, evidence });
     } });

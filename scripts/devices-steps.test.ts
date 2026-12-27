@@ -82,3 +82,36 @@ test("a screen that cannot be read yet is retried, and never counts as absence",
   expect(report.ok).toBe(false);
   expect(stepsReport(report)).toContain("final screen unavailable");
 });
+
+test("a wait limit that is not a number is refused before anything runs", () => {
+  for (const line of [`wait label="Gone" 5s`, `wait role=button label="Go"`, `wait absent label="Go" soon`, `wait 500 500`, `wait label="Go" 500 500`]) expect(() => parseSteps(line)).toThrow("Line 1: use wait");
+  for (const line of [`wait 500`, `wait label="Go"`, `wait label="Go" 500`, `wait absent label="Go"`, `wait absent label="Go" 500`]) expect(parseSteps(line)).toHaveLength(1);
+});
+
+test("a lost device or an ambiguous label never counts as absence", async () => {
+  for (const message of ["device 'emulator-5554' not found", `Selector matched 2 elements: label="Page not found"`]) {
+    const call = async () => { throw new Error(message); };
+    expect((await runSteps(parseSteps(`wait absent label="Go"`), { ...fake([[]]).deps, call })).ok).toBe(false);
+  }
+  const gone = async (args: string[]) => { if (args[0] === "get") throw new Error(`Selector did not match: label="Go"`); return { result: { nodes: [] } }; };
+  expect((await runSteps(parseSteps(`wait absent label="Go"`), { ...fake([[]]).deps, call: gone })).ok).toBe(true);
+});
+
+test("is hidden and is absent do not wait for the target to appear", async () => {
+  for (const line of [`is hidden label="Go"`, `is absent label="Go"`]) {
+    const app = fake([[]]);
+    expect((await runSteps(parseSteps(line), app.deps)).ok).toBe(true);
+    expect(app.calls[0][0]).toBe("is");
+  }
+});
+
+test("typed text may look like a ref, a target may not", () => {
+  expect(parseSteps(`type "@2fast"\nfill id=handle "@2fast"`)).toHaveLength(2);
+  expect(() => parseSteps(`fill @e12 "x"`)).toThrow("refs expire");
+});
+
+test("every backend selector key is waited for", async () => {
+  const app = fake([[]]);
+  expect((await runSteps(parseSteps(`click 'enabled=true label="Save"'`), app.deps)).ok).toBe(false);
+  expect(inputs(app.calls)).toEqual([]);
+});
